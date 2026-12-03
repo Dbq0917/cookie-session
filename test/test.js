@@ -2,6 +2,7 @@
 process.env.NODE_ENV = 'test'
 
 var assert = require('assert')
+var Buffer = require('safe-buffer').Buffer
 var connect = require('connect')
 var request = require('supertest')
 var session = require('..')
@@ -113,8 +114,8 @@ describe('Cookie Session', function () {
       it('should set cookie signature with first key', function (done) {
         request(this.app)
           .get('/set')
-          .expect(shouldHaveCookieWithValue('session', 'eyJtZXNzYWdlIjoiaGkifQ=='))
-          .expect(shouldHaveCookieWithValue('session.sig', 'vdp2-kj-91tgzbWcV1QzofT3hu0'))
+          .expect(shouldHaveCookieWithValue('session', 'v1.q1bKTS0uTkxPVbJSyshUqgUA'))
+          .expect(shouldHaveCookieWithValue('session.sig', 'rizaa7yAc441N0jboudwjZsbfnA'))
           .expect(200, '', done)
       })
 
@@ -172,8 +173,8 @@ describe('Cookie Session', function () {
       it('should set cookie signature with only key', function (done) {
         request(this.app)
           .get('/set')
-          .expect(shouldHaveCookieWithValue('session', 'eyJtZXNzYWdlIjoiaGkifQ=='))
-          .expect(shouldHaveCookieWithValue('session.sig', 'vdp2-kj-91tgzbWcV1QzofT3hu0'))
+          .expect(shouldHaveCookieWithValue('session', 'v1.q1bKTS0uTkxPVbJSyshUqgUA'))
+          .expect(shouldHaveCookieWithValue('session.sig', 'rizaa7yAc441N0jboudwjZsbfnA'))
           .expect(200, '', done)
       })
 
@@ -301,6 +302,90 @@ describe('Cookie Session', function () {
         .get('/')
         .set('Cookie', 'my.session=bogus')
         .expect(200, 'true', done)
+    })
+  })
+
+  describe('session payload', function () {
+    it('should migrate legacy base64 payloads and compress large payloads', function (done) {
+      var app = App({ signed: false })
+      app.use(function (req, res) {
+        if (req.method === 'POST') {
+          req.session.cart = createCart(200)
+          res.statusCode = 204
+          res.end()
+        } else {
+          res.setHeader('Content-Type', 'application/json')
+          res.end(JSON.stringify(req.session))
+        }
+      })
+
+      var legacy = Buffer.from(JSON.stringify({ message: 'hi' })).toString('base64')
+
+      request(app)
+        .get('/')
+        .set('Cookie', 'session=' + legacy)
+        .expect(200, { message: 'hi' })
+        .expect(function (res) {
+          var value = cookies(res).session.value
+
+          assert.strictEqual(value.slice(0, 3), 'v1.', 'legacy payload should be saved in v1 format')
+          assert.notStrictEqual(value, legacy)
+        })
+        .end(function (err, res) {
+          if (err) return done(err)
+
+          var migrated = cookieHeader(cookies(res))
+
+          request(app)
+            .get('/')
+            .set('Cookie', migrated)
+            .expect(200, { message: 'hi' }, function (err) {
+              if (err) return done(err)
+
+              request(app)
+                .post('/')
+                .set('Cookie', migrated)
+                .expect(function (res) {
+                  var value = cookies(res).session.value
+
+                  assert.strictEqual(value.slice(0, 3), 'v1.', 'payload should be compressed')
+                  assert.ok(value.length > 0 && value.length < 4096,
+                    'compressed payload should fit within a single cookie')
+                })
+                .expect(204, function (err, res) {
+                  if (err) return done(err)
+
+                  var compressed = cookieHeader(cookies(res))
+
+                  request(app)
+                    .get('/')
+                    .set('Cookie', compressed)
+                    .expect(200, function (err, res) {
+                      if (err) return done(err)
+
+                      var body = JSON.parse(res.text)
+
+                      assert.strictEqual(body.cart.length, 200)
+                      assert.strictEqual(body.message, 'hi')
+                      assert.deepStrictEqual(body.cart[0], { id: 0, name: 'item-0' })
+                      done()
+                    })
+                })
+            })
+        })
+    })
+
+    it('should not Set-Cookie when the payload is too large even compressed', function (done) {
+      var app = App({ signed: false })
+      app.use(function (req, res) {
+        req.session.blob = randomString(6400)
+        res.end()
+      })
+
+      request(app)
+        .get('/')
+        .expect(shouldNotSetCookies())
+        .expect(200, done)
     })
   })
 
@@ -617,6 +702,28 @@ function cookieHeader (cookies) {
   return Object.keys(cookies).map(function (name) {
     return name + '=' + cookies[name].value
   }).join('; ')
+}
+
+function createCart (size) {
+  var cart = []
+
+  for (var i = 0; i < size; i++) {
+    cart.push({ id: i, name: 'item-' + i })
+  }
+
+  return cart
+}
+
+function randomString (size) {
+  var str = ''
+  var seed = 0x2f6e2b1
+
+  while (str.length < size) {
+    seed = (seed * 1103515245 + 12345) & 0x7fffffff
+    str += seed.toString(36)
+  }
+
+  return str.slice(0, size)
 }
 
 function cookies (res) {

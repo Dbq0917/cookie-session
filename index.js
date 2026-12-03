@@ -16,6 +16,30 @@ var Buffer = require('safe-buffer').Buffer
 var debug = require('debug')('cookie-session')
 var Cookies = require('cookies')
 var onHeaders = require('on-headers')
+var zlib = require('zlib')
+
+/**
+ * Prefix identifying the versioned, compressed payload format.
+ * @private
+ */
+
+var COMPRESSED_PREFIX = 'v1.'
+
+/**
+ * Maximum cookie length supported by browsers, including the cookie name,
+ * value and signature overhead.
+ * @private
+ */
+
+var MAX_COOKIE_LENGTH = 4096
+
+/**
+ * Length of a default Keygrip signature (HMAC-SHA1, base64url without
+ * padding).
+ * @private
+ */
+
+var SIGNATURE_LENGTH = 27
 
 /**
  * Module exports.
@@ -124,8 +148,16 @@ function cookieSession (options) {
           cookies.set(name, '', req.sessionOptions)
         } else if ((!sess.isNew || sess.isPopulated) && sess.isChanged) {
           // save populated or non-new changed session
-          debug('save %s', name)
-          cookies.set(name, Session.serialize(sess), req.sessionOptions)
+          var value = Session.serialize(sess)
+
+          if (sessionCookieLength(name, value, req.sessionOptions) > MAX_COOKIE_LENGTH) {
+            // refuse to write a value the browser would silently drop
+            debug('session cookie of length %d exceeds limit of %d; not saving %s',
+              sessionCookieLength(name, value, req.sessionOptions), MAX_COOKIE_LENGTH, name)
+          } else {
+            debug('save %s', name)
+            cookies.set(name, value, req.sessionOptions)
+          }
         }
       } catch (e) {
         debug('error saving session %s', e.message)
@@ -243,7 +275,7 @@ function SessionContext () {
 }
 
 /**
- * Decode the base64 cookie value to an object.
+ * Decode a cookie value to an object.
  *
  * @param {String} string
  * @return {Object}
@@ -251,12 +283,21 @@ function SessionContext () {
  */
 
 function decode (string) {
-  var body = Buffer.from(string, 'base64').toString('utf8')
+  var body
+
+  if (string.slice(0, COMPRESSED_PREFIX.length) === COMPRESSED_PREFIX) {
+    var compressed = Buffer.from(string.slice(COMPRESSED_PREFIX.length), 'base64')
+    body = zlib.inflateRawSync(compressed).toString('utf8')
+  } else {
+    // legacy uncompressed base64 payload
+    body = Buffer.from(string, 'base64').toString('utf8')
+  }
+
   return JSON.parse(body)
 }
 
 /**
- * Encode an object into a base64-encoded JSON string.
+ * Encode an object into a versioned, compressed cookie value.
  *
  * @param {Object} body
  * @return {String}
@@ -265,7 +306,30 @@ function decode (string) {
 
 function encode (body) {
   var str = JSON.stringify(body)
-  return Buffer.from(str).toString('base64')
+  var compressed = zlib.deflateRawSync(Buffer.from(str))
+  return COMPRESSED_PREFIX + compressed.toString('base64')
+}
+
+/**
+ * Calculate the on-the-wire length of a session cookie, including the cookie
+ * name, value and, when signed, the separate signature cookie overhead.
+ *
+ * @param {String} name
+ * @param {String} value
+ * @param {Object} opts
+ * @return {Number}
+ * @private
+ */
+
+function sessionCookieLength (name, value, opts) {
+  var length = name.length + 1 + value.length
+
+  if (!opts || opts.signed !== false) {
+    // signature cookie: "<name>.sig=<27-char-signature>"
+    length += name.length + '.sig='.length + SIGNATURE_LENGTH
+  }
+
+  return length
 }
 
 /**

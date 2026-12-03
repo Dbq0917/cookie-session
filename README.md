@@ -272,6 +272,17 @@ following requests from the browser to either a) not have any session
 information or b) use old session information that was small enough to not
 exceed the cookie limit.
 
+The session payload is compressed with DEFLATE and stored using a versioned
+format (prefixed with `v1.`) to stay within this limit. Cookies written by
+older versions of this middleware, which contain raw base64-encoded JSON, are
+still read and are transparently rewritten in the new format on the next save.
+
+Before writing, the length of the cookie is checked including the cookie name
+and, when signed, the separate `.sig` signature cookie overhead. If the
+compressed payload still exceeds 4096 bytes, the cookie is not written at all
+and a message is logged via [`debug`](https://www.npmjs.com/package/debug),
+so no value that the browser would silently discard is ever sent.
+
 If you find your session object is hitting these limits, it is best to
 consider if  data in your session should be loaded from a database on the
 server instead of transmitted to/from the browser with every request. Or
