@@ -87,6 +87,25 @@ signed with `keys[0]`, while the other keys are valid for verification, allowing
 for key rotation. If a `Keygrip` instance is provided, it can be used to
 change signature parameters like the algorithm of the signature.
 
+Each key may be a secret string, which remains valid indefinitely, or an object
+with `key` and `expires` properties. `expires` is a `Date` or millisecond
+timestamp after which the key is no longer used to verify cookie values. For
+example:
+
+```js
+app.use(cookieSession({
+  keys: [
+    { key: 'new-key', expires: Date.now() + 30 * 24 * 60 * 60 * 1000 },
+    { key: 'old-key', expires: Date.now() + 60 * 60 * 1000 }
+  ],
+  keyGracePeriod: 5 * 60 * 1000
+}))
+```
+
+The optional `keyGracePeriod` is measured in milliseconds and is added to each
+key's `expires` time. Once a key is past its deadline, it is removed from the
+verification view for every subsequent request.
+
 ##### secret
 
 A string which will be used as single key if `keys` is not provided.

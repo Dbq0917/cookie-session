@@ -3,6 +3,7 @@ process.env.NODE_ENV = 'test'
 
 var assert = require('assert')
 var connect = require('connect')
+var Keygrip = require('keygrip')
 var request = require('supertest')
 var session = require('..')
 
@@ -144,6 +145,53 @@ describe('Cookie Session', function () {
           .get('/get')
           .set('Cookie', 'session=eyJtZXNzYWdlIjoiaGkifQ==')
           .expect(200, {}, done)
+      })
+    })
+
+    describe('when options.keys have expiration', function () {
+      var realNow = Date.now
+
+      afterEach(function () {
+        Date.now = realNow
+      })
+
+      it('should accept a key until its deadline and reject it after', function (done) {
+        var now = 1700000000000
+        var app = connect()
+        var value = 'eyJtZXNzYWdlIjoiaGkifQ=='
+        var signed = new Keygrip(['old']).sign('session=' + value)
+
+        app.use(session({
+          keys: [
+            { key: 'new', expires: now + 3600000 },
+            { key: 'old', expires: now }
+          ],
+          keyGracePeriod: 1000
+        }))
+        app.use('/get', function (req, res) {
+          res.setHeader('Content-Type', 'application/json')
+          res.end(JSON.stringify(req.session))
+        })
+
+        Date.now = function () {
+          return now + 999
+        }
+
+        request(app)
+          .get('/get')
+          .set('Cookie', 'session=' + value + '; session.sig=' + signed)
+          .expect(200, { message: 'hi' }, function (err) {
+            if (err) return done(err)
+
+            Date.now = function () {
+              return now + 1001
+            }
+
+            request(app)
+              .get('/get')
+              .set('Cookie', 'session=' + value + '; session.sig=' + signed)
+              .expect(200, {}, done)
+          })
       })
     })
 

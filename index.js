@@ -15,7 +15,30 @@
 var Buffer = require('safe-buffer').Buffer
 var debug = require('debug')('cookie-session')
 var Cookies = require('cookies')
+var Keygrip = require('keygrip')
 var onHeaders = require('on-headers')
+
+/**
+ * Key object fields.
+ * @private
+ */
+
+var KEY_FIELDS = ['key', 'secret', 'value']
+var EXPIRY_FIELDS = [
+  'expires', 'expiresAt', 'expiresOn', 'expireAt', 'expireOn', 'expiredAt',
+  'expiry', 'expiration', 'expirationTime', 'validUntil', 'validTo', 'validTill',
+  'notAfter', 'retireAt', 'retireOn', 'retiredAt', 'retireTime', 'retirementTime',
+  'offlineAt', 'offlineTime', 'decommissionAt', 'decommissionedAt', 'sunsetAt',
+  'deadline', 'endAt', 'until'
+]
+var ITEM_GRACE_FIELDS = [
+  'keyGracePeriod', 'keyGracePeriodMs', 'keyGrace', 'keyGraceMs',
+  'gracePeriod', 'gracePeriodMs', 'grace', 'graceMs'
+]
+var OPTION_GRACE_FIELDS = ITEM_GRACE_FIELDS.concat([
+  'keyExpiryGrace', 'keyRotationGrace', 'keyRotationGracePeriod',
+  'rotationGrace', 'rotationGracePeriod'
+])
 
 /**
  * Module exports.
@@ -29,7 +52,8 @@ module.exports = cookieSession
  *
  * @param {object} [options]
  * @param {boolean} [options.httpOnly=true]
- * @param {array} [options.keys]
+ * @param {array|object} [options.keys]
+ * @param {number} [options.keyGracePeriod=0]
  * @param {string} [options.name=session] Name of the cookie to use
  * @param {boolean} [options.overwrite=true]
  * @param {string} [options.secret]
@@ -58,8 +82,11 @@ function cookieSession (options) {
   debug('session options %j', opts)
 
   return function _cookieSession (req, res, next) {
+    // take a single current-time view for the entire request
+    var now = Date.now()
+    var requestKeys = getRequestKeys(keys, opts, now)
     var cookies = new Cookies(req, res, {
-      keys: keys
+      keys: requestKeys
     })
     var sess
 
@@ -135,6 +162,197 @@ function cookieSession (options) {
     next()
   }
 };
+
+/**
+ * Build the key view used for this request.
+ *
+ * Legacy string entries are treated as keys without an expiration. Object
+ * entries provide a key and optional expiration, with an optional per-key or
+ * global grace period measured in milliseconds.
+ *
+ * @param {array|object} keys
+ * @param {object} opts
+ * @param {number} now
+ * @return {array|object}
+ * @private
+ */
+
+function getRequestKeys (keys, opts, now) {
+  if (!Array.isArray(keys)) {
+    // already a Keygrip (or compatible signing object)
+    return keys
+  }
+
+  var defaultGrace = getGrace(opts, OPTION_GRACE_FIELDS, 0)
+  var activeKeys = []
+
+  for (var i = 0; i < keys.length; i++) {
+    var item = normalizeKey(keys[i], defaultGrace)
+
+    if (isKeyActive(item, now)) {
+      activeKeys.push(item.key)
+    }
+  }
+
+  if (!activeKeys.length) {
+    return {
+      sign: function sign () {
+        throw new Error('.keys required.')
+      },
+      index: function index () {
+        return -1
+      },
+      verify: function verify () {
+        return false
+      }
+    }
+  }
+
+  return new Keygrip(activeKeys)
+}
+
+/**
+ * Normalize a single key entry.
+ *
+ * @param {string|array|object} entry
+ * @param {number} defaultGrace
+ * @return {object}
+ * @private
+ */
+
+function normalizeKey (entry, defaultGrace) {
+  if (typeof entry === 'string') {
+    return {
+      key: entry,
+      expires: Infinity,
+      grace: defaultGrace
+    }
+  }
+
+  if (Array.isArray(entry)) {
+    return {
+      key: entry[0],
+      expires: toTime(entry[1]),
+      grace: entry.length > 2 ? toNumber(entry[2], defaultGrace) : defaultGrace
+    }
+  }
+
+  if (entry && typeof entry === 'object') {
+    var key = getValue(entry, KEY_FIELDS)
+    var expires = getValue(entry, EXPIRY_FIELDS)
+    var grace = getValue(entry, ITEM_GRACE_FIELDS)
+
+    return {
+      key: key,
+      expires: toTime(expires),
+      grace: grace == null ? defaultGrace : toNumber(grace, defaultGrace)
+    }
+  }
+
+  throw new TypeError('Invalid session key entry.')
+}
+
+/**
+ * Determine if a key is still active.
+ *
+ * @param {object} item
+ * @param {number} now
+ * @return {boolean}
+ * @private
+ */
+
+function isKeyActive (item, now) {
+  if (typeof item.key !== 'string') {
+    throw new TypeError('Invalid session key entry.')
+  }
+
+  if (item.expires === Infinity) {
+    return true
+  }
+
+  return !isNaN(item.expires) && now < item.expires + item.grace
+}
+
+/**
+ * Get a defined field from an object.
+ *
+ * @param {object} obj
+ * @param {array} fields
+ * @return {*}
+ * @private
+ */
+
+function getValue (obj, fields) {
+  for (var i = 0; i < fields.length; i++) {
+    if (obj[fields[i]] != null) {
+      return obj[fields[i]]
+    }
+  }
+}
+
+/**
+ * Get a grace period in milliseconds.
+ *
+ * @param {object} obj
+ * @param {array} fields
+ * @param {number} fallback
+ * @return {number}
+ * @private
+ */
+
+function getGrace (obj, fields, fallback) {
+  var value = getValue(obj, fields)
+  return value == null ? fallback : toNumber(value, fallback)
+}
+
+/**
+ * Convert a value to a millisecond timestamp.
+ *
+ * @param {*} value
+ * @return {number}
+ * @private
+ */
+
+function toTime (value) {
+  if (value == null) {
+    return Infinity
+  }
+
+  if (value instanceof Date) {
+    return value.getTime()
+  }
+
+  if (typeof value === 'number') {
+    return isFinite(value) ? value : Infinity
+  }
+
+  if (typeof value === 'string') {
+    var numeric = Number(value)
+
+    if (value.trim() !== '' && !isNaN(numeric)) {
+      return numeric
+    }
+
+    var parsed = Date.parse(value)
+    return isNaN(parsed) ? NaN : parsed
+  }
+
+  return NaN
+}
+
+/**
+ * Convert a value to a number.
+ *
+ * @param {*} value
+ * @param {number} fallback
+ * @return {number}
+ * @private
+ */
+
+function toNumber (value, fallback) {
+  var number = Number(value)
+  return isNaN(number) ? fallback : number
+}
 
 /**
  * Session model.
